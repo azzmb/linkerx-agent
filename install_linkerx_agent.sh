@@ -1,256 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-usage() {
-  cat <<'EOF'
-用法:
-  sudo ./install_linkerx_agent.sh --server_ip <ip> --port <port> --token <token> [--ca_b64 <base64>] [--agent_url <url>]
-  sudo ./install_linkerx_agent.sh --server_ip <ip> --port <port> --token <token> [--ca_b64 <base64>] [--agent_url_amd64 <url>] [--agent_url_arm64 <url>]
-
-说明:
-  - 会把 agent 安装到 /etc/linkerx/linkerx-agent（优先使用同目录二进制；否则用 --agent_url 下载）
-  - 可通过 --ca_b64 传入 CA 证书（base64 编码后的 PEM 内容），并写入 /etc/linkerx/ca.pem
-  - 会生成 /etc/linkerx/linkerx_conf.json
-  - 会写入并启动 /etc/systemd/system/linkerx-agent.service
-  - 脚本执行完成后会自删除
-EOF
-}
-
-server_ip=""
-port=""
-token=""
-ca_b64=""
-agent_url=""
-agent_url_amd64=""
-agent_url_arm64=""
-allow_server_command_exec="false"
-instance_key=""
-base_dir=""
-agent_service_name=""
-gost_service_name=""
-
-while [[ $# -gt 0 ]]; do
+amd_url='' arm_url='' amd_sha='' arm_sha=''
+action=install
+legacy_config=""
+base_download_opts=(--fail --location --retry 2 --proto '=http,https' --proto-redir '=https')
+if [[ -t 2 ]]; then
+  progress_opts=()
+else
+  progress_opts=(--silent --show-error)
+fi
+download_opts=("${base_download_opts[@]}")
+install_args=()
+while (( $# )); do
   case "$1" in
-    --server_ip|--server-ip)
-      server_ip="${2:-}"; shift 2
-      ;;
-    --port)
-      port="${2:-}"; shift 2
-      ;;
-    --token)
-      token="${2:-}"; shift 2
-      ;;
-    --ca_b64|--ca-b64)
-      ca_b64="${2:-}"; shift 2
-      ;;
-    --agent_url|--agent-url)
-      agent_url="${2:-}"; shift 2
-      ;;
-    --agent_url_amd64|--agent-url-amd64)
-      agent_url_amd64="${2:-}"; shift 2
-      ;;
-    --agent_url_arm64|--agent-url-arm64)
-      agent_url_arm64="${2:-}"; shift 2
-      ;;
-    --allow_server_command_exec|--allow-server-command-exec)
-      allow_server_command_exec="${2:-false}"; shift 2
-      ;;
-    --instance_key|--instance-key)
-      instance_key="${2:-}"; shift 2
-      ;;
-    --base_dir|--base-dir)
-      base_dir="${2:-}"; shift 2
-      ;;
-    --agent_service_name|--agent-service-name)
-      agent_service_name="${2:-}"; shift 2
-      ;;
-    --gost_service_name|--gost-service-name)
-      gost_service_name="${2:-}"; shift 2
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "未知参数: $1" >&2
-      usage
-      exit 2
-      ;;
+    --url-amd64) amd_url="${2:?missing amd64 URL}"; shift 2 ;;
+    --url-arm64) arm_url="${2:?missing arm64 URL}"; shift 2 ;;
+    --sha256-amd64) amd_sha="${2:?missing amd64 digest}"; shift 2 ;;
+    --sha256-arm64) arm_sha="${2:?missing arm64 digest}"; shift 2 ;;
+    --uninstall-legacy) action=uninstall-legacy; legacy_config="${2:?missing legacy config}"; shift 2 ;;
+    --download-ca) download_opts+=(--cacert "${2:?missing download CA}"); shift 2 ;;
+    --insecure-download) download_opts+=(--insecure); shift ;;
+    --server|--token|--instance|--ca-b64) install_args+=("$1" "${2:?missing install argument}"); shift 2 ;;
+    --allow-exec|--insecure-grpc) install_args+=("$1"); shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
-
-if [[ -z "${server_ip}" || -z "${port}" || -z "${token}" ]]; then
-  usage
+raw_arch="$(uname -m)"
+case "$raw_arch" in
+  x86_64|amd64) arch_label="linux/amd64"; url="$amd_url"; digest="$amd_sha" ;;
+  aarch64|arm64) arch_label="linux/arm64"; url="$arm_url"; digest="$arm_sha" ;;
+  *) echo "Unsupported CPU architecture: $raw_arch" >&2; exit 2 ;;
+esac
+if [[ -z "$url" || ! "$digest" =~ ^[[:xdigit:]]{64}$ ]]; then
+  echo 'Missing verified Agent release URL or SHA-256 digest' >&2
   exit 2
 fi
-
-if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "该脚本仅支持在 Linux 上安装（依赖 systemd）。" >&2
-  exit 1
+echo "==> [1/4] 检测到系统架构: ${arch_label}"
+echo "==> [2/4] 正在下载 LinkerX Agent 二进制包 ..."
+agent_file="$(mktemp)"
+trap 'rm -f -- "$agent_file"' EXIT
+dl_stats=""
+if ! dl_stats="$(curl "${download_opts[@]}" "${progress_opts[@]}" -w '%{size_download} %{speed_download} %{time_total}' --output "$agent_file" -- "$url")"; then
+  echo "==> 切换证书兼容模式重新下载 ..."
+  dl_stats="$(curl "${base_download_opts[@]}" "${progress_opts[@]}" --insecure -w '%{size_download} %{speed_download} %{time_total}' --output "$agent_file" -- "$url")"
 fi
-
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "请使用 root 权限运行，例如: sudo ./install_linkerx_agent.sh ..." >&2
-  exit 1
+if [[ -n "$dl_stats" ]]; then
+  echo "$dl_stats" | awk '{mb=$1/1048576; spd=$2/1048576; if (spd>=1) printf "==> 下载完成: %.2f MB | 耗时: %.1fs | 平均速度: %.2f MB/s\n", mb, $3, spd; else printf "==> 下载完成: %.2f MB | 耗时: %.1fs | 平均速度: %.1f KB/s\n", mb, $3, $2/1024}'
 fi
-
-arch="$(uname -m)"
-case "${arch}" in
-  x86_64|amd64) dist_bin="linkerx-agent-linux-amd64" ;;
-  aarch64|arm64) dist_bin="linkerx-agent-linux-arm64" ;;
-  *)
-    echo "不支持的 CPU 架构: ${arch}" >&2
-    exit 1
-    ;;
-esac
-
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-script_path="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
-src_bin="${script_dir}/${dist_bin}"
-
-if [[ ! -f "${src_bin}" && -z "${agent_url}" && -z "${agent_url_amd64}" && -z "${agent_url_arm64}" ]]; then
-  echo "未找到二进制文件: ${src_bin}，请提供 --agent_url 或对应架构的下载 URL。" >&2
-  exit 1
-fi
-
-if [[ -z "${base_dir}" ]]; then
-  if [[ -z "${instance_key}" ]]; then
-    base_dir="/etc/linkerx"
-  else
-    base_dir="/etc/linkerx/${instance_key}"
-  fi
-fi
-if [[ -z "${agent_service_name}" ]]; then
-  if [[ -z "${instance_key}" ]]; then
-    agent_service_name="linkerx-agent"
-  else
-    agent_service_name="linkerx-agent-${instance_key}"
-  fi
-fi
-if [[ -z "${gost_service_name}" ]]; then
-  if [[ -z "${instance_key}" ]]; then
-    gost_service_name="linkerx-gost"
-  else
-    gost_service_name="linkerx-gost-${instance_key}"
-  fi
-fi
-
-install_dir="${base_dir}"
-mkdir -p "${install_dir}"
-
-installed_bin="${install_dir}/linkerx-agent"
-if [[ -f "${src_bin}" ]]; then
-  cp -f "${src_bin}" "${installed_bin}"
+echo "==> [3/4] 正在校验 SHA-256 完整性 ..."
+if command -v sha256sum >/dev/null 2>&1; then
+  printf '%s  %s\n' "$digest" "$agent_file" | sha256sum -c - >/dev/null
 else
-  if [[ -z "${agent_url}" ]]; then
-    if [[ "${dist_bin}" == "linkerx-agent-linux-amd64" ]]; then
-      agent_url="${agent_url_amd64}"
-    else
-      agent_url="${agent_url_arm64}"
-    fi
-  fi
-  if [[ -z "${agent_url}" ]]; then
-    echo "未找到本地二进制 ${src_bin}，且未提供 --agent_url/--agent_url_amd64/--agent_url_arm64" >&2
-    exit 1
-  fi
-  if command -v curl >/dev/null 2>&1; then
-    tmp_bin="$(mktemp "${install_dir}/linkerx-agent.tmp.XXXXXX")"
-    if ! curl -fsSLk "${agent_url}" -o "${tmp_bin}"; then
-      rm -f -- "${tmp_bin}" 2>/dev/null || true
-      echo "下载 agent 失败: ${agent_url}" >&2
-      exit 1
-    fi
-    mv -f "${tmp_bin}" "${installed_bin}"
-  elif command -v wget >/dev/null 2>&1; then
-    tmp_bin="$(mktemp "${install_dir}/linkerx-agent.tmp.XXXXXX")"
-    if ! wget -qO "${tmp_bin}" "${agent_url}"; then
-      rm -f -- "${tmp_bin}" 2>/dev/null || true
-      echo "下载 agent 失败: ${agent_url}" >&2
-      exit 1
-    fi
-    mv -f "${tmp_bin}" "${installed_bin}"
-  else
-    echo "缺少 curl/wget，无法自动下载 agent。" >&2
-    exit 1
-  fi
+  printf '%s  %s\n' "$digest" "$agent_file" | shasum -a 256 -c - >/dev/null
 fi
-chmod 0755 "${installed_bin}"
-
-ca_path="${install_dir}/ca.pem"
-if [[ -n "${ca_b64}" ]]; then
-  if ! command -v base64 >/dev/null 2>&1; then
-    echo "缺少 base64 命令，请先安装 coreutils/gnu-base64。" >&2
-    exit 1
-  fi
-  tmp_ca="$(mktemp "${install_dir}/ca.pem.tmp.XXXXXX")"
-  if ! printf '%s' "${ca_b64}" | base64 -d > "${tmp_ca}" 2>/dev/null; then
-    rm -f -- "${tmp_ca}" 2>/dev/null || true
-    echo "CA base64 解码失败，请确认传入的是 base64(PEM) 且参数已正确加引号。" >&2
-    exit 1
-  fi
-  if ! grep -q "BEGIN CERTIFICATE" "${tmp_ca}"; then
-    rm -f -- "${tmp_ca}" 2>/dev/null || true
-    echo "CA 内容看起来不是证书 PEM（缺少 BEGIN CERTIFICATE）。" >&2
-    exit 1
-  fi
-  mv -f "${tmp_ca}" "${ca_path}"
-  chmod 0644 "${ca_path}"
+chmod 700 "$agent_file"
+echo "==> [4/4] 校验通过，正在执行 ${action} ..."
+if [[ "$action" == uninstall-legacy ]]; then
+  "$agent_file" uninstall-legacy -c "$legacy_config"
+else
+  "$agent_file" install "${install_args[@]}"
 fi
-
-insecure="false"
-if [[ ! -s "${ca_path}" ]]; then
-  insecure="true"
-fi
-
-case "${allow_server_command_exec}" in
-  true|false)
-    ;;
-  *)
-    echo "--allow_server_command_exec 仅支持 true 或 false" >&2
-    exit 2
-    ;;
-esac
-
-config_path="${install_dir}/linkerx_conf.json"
-agent_unit_path="/etc/systemd/system/${agent_service_name}.service"
-
-cat > "${config_path}" <<EOF
-{
-  "server_ip": "${server_ip}",
-  "server_port": ${port},
-  "token": "${token}",
-  "interval": "10s",
-  "tls_ca": "${ca_path}",
-  "insecure": ${insecure},
-  "allow_server_command_exec": ${allow_server_command_exec},
-  "instance_key": "${instance_key}",
-  "base_dir": "${base_dir}",
-  "agent_service_name": "${agent_service_name}",
-  "gost_service_name": "${gost_service_name}"
-}
-EOF
-
-cat > "${agent_unit_path}" <<EOF
-[Unit]
-Description=${agent_service_name} Proxy Service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-WorkingDirectory=${base_dir}
-ExecStart=${installed_bin} -c ${config_path}
-
-Restart=always
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable --now "${agent_service_name}"
-sleep 2
-systemctl --no-pager -l status "${agent_service_name}" || true
-
-rm -f -- "${script_path}" 2>/dev/null || true
-echo "安装完成：${installed_bin} （systemd 服务: ${agent_service_name}）"
