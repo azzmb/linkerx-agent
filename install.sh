@@ -2,8 +2,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
 INSTALL_DIR="${INSTALL_DIR:-/opt/LinkerX}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
 WEB_PORT="${WEB_PORT:-6443}"
@@ -12,26 +10,40 @@ INSTALL_MODE="${INSTALL_MODE:-}"
 LINKERX_LIC_LICENSE_ID="${LINKERX_LIC_LICENSE_ID:-}"
 LINKERX_LIC_ENROLL_TOKEN="${LINKERX_LIC_ENROLL_TOKEN:-}"
 
-BACKEND_IMAGE="${BACKEND_IMAGE:-azzmb/linkerx-backend:latest}"
-FRONTEND_IMAGE="${FRONTEND_IMAGE:-azzmb/linkerx-frontend:latest}"
-
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  cat <<EOF
-用法:
-  bash deploy/online/install_online.sh
-
-环境变量:
-  INSTALL_DIR=/opt/LinkerX
-  PUBLIC_BASE_URL=https://<ip>:<port>
-  WEB_PORT=6443
-  GRPC_PORT=6080
-  INSTALL_MODE=upgrade|reinstall
-  BACKEND_IMAGE=${BACKEND_IMAGE}
-  FRONTEND_IMAGE=${FRONTEND_IMAGE}
-  LINKERX_LIC_LICENSE_ID=...         可选
-  LINKERX_LIC_ENROLL_TOKEN=...       可选
-EOF
+bundle="${LINKERX_BUNDLE_DIR:-}"
+if [[ "${BASH_SOURCE[0]##*/}" == install_offline.sh ]]; then bundle="$SCRIPT_DIR"; fi
+release_base='@RELEASE_BASE_URL@'
+if [[ "$release_base" == @*@ ]]; then release_base=""; fi
+release_base="${LINKERX_RELEASE_BASE_URL:-$release_base}"
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  echo "运行脚本后选择 1 仅升级，或设置 INSTALL_MODE=upgrade。INSTALL_DIR 默认 /opt/LinkerX。"
+  echo "在线默认拉取 azzmb/linkerx-backend 和 azzmb/linkerx-frontend，可用 BACKEND_IMAGE、FRONTEND_IMAGE 指定完整镜像名。"
   exit 0
+fi
+
+check_sums() {
+  if command -v sha256sum >/dev/null; then sha256sum -c "$1"; else shasum -a 256 -c "$1"; fi
+}
+
+# An explicitly configured archive publisher uses the same offline installer.
+if [[ -z "$bundle" && -n "${LINKERX_BUNDLE_URL:-}$release_base" ]]; then
+  case "$(uname -m)" in
+    amd64|x86_64) arch=amd64; expected='@AMD64_SHA256@' ;;
+    arm64|aarch64) arch=arm64; expected='@ARM64_SHA256@' ;;
+    *) echo "不支持的面板架构" >&2; exit 2 ;;
+  esac
+  expected="${LINKERX_BUNDLE_SHA256:-$expected}"
+  url="${LINKERX_BUNDLE_URL:-${release_base%/}/linkerx-bundle-linux-${arch}.tar.gz}"
+  [[ "$expected" =~ ^[[:xdigit:]]{64}$ && "$url" =~ ^https?:// ]] || { echo "需要发布归档的 URL 和 SHA-256" >&2; exit 2; }
+  work="$(mktemp -d)"
+  trap 'rm -rf -- "$work"' EXIT
+  curl -fsSL --proto '=https,http' --proto-redir '=https' -o "$work/bundle.tar.gz" -- "$url"
+  ( cd "$work"; printf '%s  bundle.tar.gz\n' "$expected" | check_sums - )
+  tar -tzf "$work/bundle.tar.gz" | awk '/^\// || /(^|\/)\.\.(\/|$)/ {exit 1}'
+  tar -tvzf "$work/bundle.tar.gz" | awk '!/^[-d]/ {exit 1}'
+  tar -xzf "$work/bundle.tar.gz" -C "$work" --no-same-owner --no-same-permissions
+  bundle="$work/linkerx-bundle-linux-$arch"
+  if [[ ! -d "$bundle" ]]; then bundle="$work"; fi
 fi
 
 detect_host_ip() {
@@ -73,23 +85,23 @@ prompt_with_default() {
   echo "${out}"
 }
 
-prompt_required() {
-  local prompt="$1"
-  local out=""
-  if [[ ! -t 0 ]]; then
-    echo "${prompt} 不能为空" >&2
-    return 1
-  fi
-  while true; do
-    read -r -p "${prompt}: " out || true
-    out="$(echo "${out}" | tr -d '[:space:]')"
-    if [[ -n "${out}" ]]; then
-      echo "${out}"
-      return 0
-    fi
-    echo "不能为空，请重新输入" >&2
-  done
-}
+if [[ ! -w "$(dirname "$INSTALL_DIR")" && ! -d "$INSTALL_DIR" ]]; then
+  INSTALL_DIR="${HOME}/LinkerX"
+fi
+
+if command -v docker >/dev/null 2>&1; then
+  :
+else
+  echo "docker not found"
+  exit 1
+fi
+
+if docker compose version >/dev/null 2>&1; then
+  :
+else
+  echo "docker compose not found"
+  exit 1
+fi
 
 rand_b64() {
   if command -v openssl >/dev/null 2>&1; then
@@ -99,48 +111,20 @@ rand_b64() {
   head -c 32 /dev/urandom | base64 | tr -d '\n'
 }
 
-rand_lc_alnum() {
-  local n="${1:-64}"
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex $(((n+1)/2)) | tr -d '\n' | cut -c1-"${n}"
-    return 0
-  fi
-  tr -dc 'a-z0-9' </dev/urandom | head -c "${n}"
-}
-
-update_agent_artifacts() {
-  local file="$1"
-  local artifacts="$2"
-  if [[ ! -f "${file}" ]]; then
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "${file}" "${artifacts}" <<'PY'
-import json
-import sys
-
-try:
-    path = sys.argv[1]
-    artifacts = json.loads(sys.argv[2])
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    data.setdefault("agent_update", {})
-    data["agent_update"].setdefault("release", {})
-    data["agent_update"]["release"]["artifacts"] = artifacts
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-except Exception as e:
-    sys.stderr.write(f"failed updating agent artifacts: {e}\n")
-    sys.exit(1)
-PY
-    return $?
-  fi
-  if command -v jq >/dev/null 2>&1; then
-    jq --argjson artifacts "${artifacts}" '.agent_update.release.artifacts=$artifacts' "${file}" > "${file}.tmp" && mv "${file}.tmp" "${file}"
-    return 0
-  fi
-  echo "python3 or jq not found; skip updating agent artifacts" >&2
-  return 1
+gen_admin_password() {
+  local raw="" candidate=""
+  while true; do
+    if command -v openssl >/dev/null 2>&1; then
+      raw="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9')"
+    else
+      raw="$(head -c 128 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9')"
+    fi
+    candidate="${raw:0:16}"
+    if [[ "${#candidate}" -eq 16 && "${candidate}" =~ [A-Z] && "${candidate}" =~ [a-z] && "${candidate}" =~ [0-9] ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done
 }
 
 normalize_install_mode() {
@@ -161,50 +145,13 @@ existing_install_mode_default() {
   echo "reinstall"
 }
 
-if [[ ! -w "$(dirname "$INSTALL_DIR")" && ! -d "$INSTALL_DIR" ]]; then
-  INSTALL_DIR="${HOME}/LinkerX"
-fi
-
-mkdir -p "${INSTALL_DIR}/config" "${INSTALL_DIR}/config/nginx/certs" "${INSTALL_DIR}/data" "${INSTALL_DIR}/data/downloads/agent" "${INSTALL_DIR}/data/certs/monitor-grpc"
-
-if ! command -v docker >/dev/null 2>&1; then
-  echo "docker not found"
-  exit 1
-fi
-if ! docker compose version >/dev/null 2>&1; then
-  echo "docker compose not found"
-  exit 1
-fi
-
-download_agent() {
-  local url="$1"
-  local out="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "${out}" "${url}"
-    return 0
-  fi
-  if command -v wget >/dev/null 2>&1; then
-    wget -q -O "${out}" "${url}"
-    return 0
-  fi
-  echo "curl or wget not found"
-  return 1
-}
-
-download_agent "https://raw.githubusercontent.com/azzmb/linkerx-agent/main/linkerx-agent-linux-amd64" "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64"
-chmod +x "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" || true
-download_agent "https://raw.githubusercontent.com/azzmb/linkerx-agent/main/linkerx-agent-linux-arm64" "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64"
-chmod +x "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" || true
-download_agent "https://raw.githubusercontent.com/azzmb/linkerx-agent/main/install_linkerx_agent.sh" "${INSTALL_DIR}/data/downloads/agent/install_linkerx_agent.sh"
-chmod +x "${INSTALL_DIR}/data/downloads/agent/install_linkerx_agent.sh" || true
-
 MODE="$(normalize_install_mode "${INSTALL_MODE}")"
 if [[ -z "${MODE}" ]]; then
   DEFAULT_MODE="$(existing_install_mode_default)"
   if [[ -t 0 ]]; then
     echo "安装模式:"
     echo "  1) 仅升级（更新容器，保留配置）"
-    echo "  2) 安装（重置配置或安装）"
+    echo "  2) 重新安装（重置配置与安全项）"
     CHOICE="$(prompt_with_default '选择 (1/2 或 upgrade/reinstall)' "${DEFAULT_MODE}")"
     MODE="$(normalize_install_mode "${CHOICE}")"
   fi
@@ -213,99 +160,156 @@ if [[ -z "${MODE}" ]]; then
   fi
 fi
 
-ARTIFACTS_JSON="[]"
+if [[ "$MODE" == upgrade && ! -f "$INSTALL_DIR/docker-compose.yml" ]]; then
+  echo "找不到已有面板 $INSTALL_DIR/docker-compose.yml" >&2
+  exit 1
+fi
 
-docker pull "${BACKEND_IMAGE}" >/dev/null
-docker pull "${FRONTEND_IMAGE}" >/dev/null
+if [[ "$MODE" == reinstall && ( -e "$INSTALL_DIR/data/linkerx.db" || -e "$INSTALL_DIR/data/linkerx.db-wal" || -e "$INSTALL_DIR/data/linkerx.db-shm" ) ]]; then
+  echo "检测到目标目录已存在旧安装数据：$INSTALL_DIR/data/linkerx.db" >&2
+  echo "为避免重置安全密钥导致原有数据无法登录，已退出重新安装。" >&2
+  echo "如需更新容器并保留现有配置与数据，请选择 1 (upgrade)；如需全新重装，请先停止旧服务并备份或清理 $INSTALL_DIR 后再执行。" >&2
+  exit 1
+fi
 
-if [[ "${MODE}" == "upgrade" ]]; then
-  if [[ ! -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
-    echo "existing install not found: ${INSTALL_DIR}/docker-compose.yml"
+load_image() {
+  local output ref
+  output="$(docker load -i "$1")" || return 1
+  ref="$(printf '%s\n' "$output" | sed -n -e 's/^Loaded image: //p' -e 's/^Loaded image ID: //p')"
+  [[ -n "$ref" && "$ref" != *$'\n'* ]] || { echo "无法识别 $1 的镜像" >&2; return 1; }
+  docker image inspect -f '{{.Id}}' "$ref"
+}
+
+if [[ -n "$bundle" ]]; then
+  ( cd "$bundle"; check_sums SHA256SUMS )
+  BACKEND_IMAGE="$(load_image "$bundle/images/linkerx-backend.tar")"
+  NGINX_IMAGE="$(load_image "$bundle/images/linkerx-frontend.tar")"
+else
+  BACKEND_IMAGE="${BACKEND_IMAGE:-azzmb/linkerx-backend:${IMAGE_TAG:-latest}}"
+  NGINX_IMAGE="${FRONTEND_IMAGE:-azzmb/linkerx-frontend:${IMAGE_TAG:-latest}}"
+  docker pull "$BACKEND_IMAGE"
+  docker pull "$NGINX_IMAGE"
+fi
+
+# The backend can supply this public certificate to new nodes on self-signed panels.
+stage_panel_certificate() {
+  local cert="$INSTALL_DIR/config/nginx/certs/tls.crt" dest="$INSTALL_DIR/data/certs/panel-download.pem" identity subject issuer
+  [[ -f "$cert" ]] || return 0
+  identity="$(openssl x509 -in "$cert" -noout -subject -issuer -nameopt RFC2253)" || return 1
+  subject="${identity%%$'\n'*}"
+  issuer="${identity##*$'\n'}"
+  if [[ "${subject#subject=}" == "${issuer#issuer=}" ]]; then
+    mkdir -p "$INSTALL_DIR/data/certs"
+    install -m 644 "$cert" "$dest"
+  elif [[ -f "$dest" ]]; then
+    rm -f -- "$dest"
+  fi
+}
+
+ensure_nginx_backup_limits() {
+  local conf="$INSTALL_DIR/config/nginx.conf"
+  [[ -f "$conf" ]] || return 0
+  if ! grep -q 'client_max_body_size' "$conf"; then
+    local tmp
+    tmp="$(mktemp "$INSTALL_DIR/config/nginx.conf.XXXXXX")"
+    if awk '
+      /^[[:space:]]*location[[:space:]]+\/api\/[[:space:]]*\{/ && !done {
+        print
+        print "      client_max_body_size 512m;"
+        print "      proxy_read_timeout 300s;"
+        print "      proxy_send_timeout 300s;"
+        done = 1
+        next
+      }
+      { print }
+    ' "$conf" > "$tmp"; then
+      chmod 644 "$tmp" || true
+      mv -f -- "$tmp" "$conf"
+    else
+      rm -f -- "$tmp"
+    fi
+  fi
+  if ! grep -q '/api/downloads/agent/' "$conf"; then
+    local tmp2
+    tmp2="$(mktemp "$INSTALL_DIR/config/nginx.conf.XXXXXX")"
+    if awk '
+      /^[[:space:]]*location[[:space:]]+\/api\/[[:space:]]*\{/ && !done {
+        print "    location ^~ /api/downloads/agent/ {"
+        print "      proxy_http_version 1.1;"
+        print "      proxy_set_header Connection \"\";"
+        print "      proxy_buffering off;"
+        print "      proxy_max_temp_file_size 0;"
+        print "      proxy_read_timeout 600s;"
+        print "      proxy_send_timeout 600s;"
+        print "      proxy_pass http://backend:8000;"
+        print "      proxy_set_header Host $host;"
+        print "      proxy_set_header X-Real-IP $remote_addr;"
+        print "      proxy_set_header X-Forwarded-Proto $scheme;"
+        print "      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+        print "      add_header X-Accel-Buffering \"no\" always;"
+        print "    }"
+        print ""
+        done = 1
+      }
+      { print }
+    ' "$conf" > "$tmp2"; then
+      chmod 644 "$tmp2" || true
+      mv -f -- "$tmp2" "$conf"
+    else
+      rm -f -- "$tmp2"
+    fi
+  fi
+}
+
+if [[ "$MODE" == upgrade ]]; then
+  cd "$INSTALL_DIR"
+  INSTALL_DIR="$PWD"
+  compose=docker-compose.yml
+  frontend_service="$(docker compose config --services | awk '/^(frontend|nginx)$/')"
+  [[ "$frontend_service" == nginx || "$frontend_service" == frontend ]] || { echo "无法识别前端服务" >&2; exit 1; }
+  candidate="$(mktemp ./docker-compose.upgrade.XXXXXXXX)"
+  # Preserve the original permissions, mounts, ports, comments and other services.
+  if ! ( cp -p "$compose" "$candidate" &&
+    awk -v backend="$BACKEND_IMAGE" -v frontend="$NGINX_IMAGE" -v web="$frontend_service" '
+      /^[^[:space:]#]/ { services = ($0 ~ /^services:[[:space:]]*(#.*)?$/); service = "" }
+      services && /^  [[:alnum:]_.-]+:/ { service = $1; sub(/:$/, "", service) }
+      services && (service == "backend" || service == web) && /^    image:[[:space:]]/ {
+        comment = match($0, /[[:space:]]+#/) ? substr($0, RSTART) : ""
+        $0 = "    image: " (service == "backend" ? backend : frontend) comment
+        seen[service]++
+      }
+      { print }
+      END { if (seen["backend"] != 1 || seen[web] != 1) exit 1 }
+    ' "$compose" > "$candidate" &&
+    docker compose -f "$candidate" config --quiet &&
+    stage_panel_certificate &&
+    ensure_nginx_backup_limits ); then
+    rm -f -- "$candidate"
+    echo "无法更新原 Compose 配置，请检查 backend 和 $frontend_service 的 image 字段。" >&2
     exit 1
   fi
-  download_agent "https://raw.githubusercontent.com/azzmb/linkerx-agent/main/linkerx-agent-linux-amd64" "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64"
-  chmod +x "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" || true
-  download_agent "https://raw.githubusercontent.com/azzmb/linkerx-agent/main/linkerx-agent-linux-arm64" "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64"
-  chmod +x "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" || true
-  download_agent "https://raw.githubusercontent.com/azzmb/linkerx-agent/main/install_linkerx_agent.sh" "${INSTALL_DIR}/data/downloads/agent/install_linkerx_agent.sh"
-  chmod +x "${INSTALL_DIR}/data/downloads/agent/install_linkerx_agent.sh" || true
-  if [[ -f "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" ]]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      AGENT_AMD64_SHA="$(sha256sum "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" | awk '{print $1}')"
-    else
-      AGENT_AMD64_SHA="$(shasum -a 256 "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" | awk '{print $1}')"
-    fi
-    ARTIFACTS_JSON="[{\"os\":\"linux\",\"arch\":\"amd64\",\"path\":\"/downloads/agent/linkerx-agent-linux-amd64\",\"sha256\":\"${AGENT_AMD64_SHA}\"}"
-  fi
-  if [[ -f "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" ]]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      AGENT_ARM64_SHA="$(sha256sum "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" | awk '{print $1}')"
-    else
-      AGENT_ARM64_SHA="$(shasum -a 256 "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" | awk '{print $1}')"
-    fi
-    if [[ "${ARTIFACTS_JSON}" != "["* ]]; then
-      ARTIFACTS_JSON="["
-    fi
-    if [[ "${ARTIFACTS_JSON}" != "[" ]]; then
-      ARTIFACTS_JSON="${ARTIFACTS_JSON},"
-    fi
-    ARTIFACTS_JSON="${ARTIFACTS_JSON}{\"os\":\"linux\",\"arch\":\"arm64\",\"path\":\"/downloads/agent/linkerx-agent-linux-arm64\",\"sha256\":\"${AGENT_ARM64_SHA}\"}"
-  fi
-  if [[ "${ARTIFACTS_JSON}" == "["* ]]; then
-    ARTIFACTS_JSON="${ARTIFACTS_JSON}]"
-  else
-    ARTIFACTS_JSON="[]"
-  fi
-  update_agent_artifacts "${INSTALL_DIR}/config/linkerx_conf.json" "${ARTIFACTS_JSON}" || true
-  cd "${INSTALL_DIR}"
-  docker compose up -d --force-recreate
-  echo "ok"
+  mv -f -- "$candidate" "$compose"
+  docker compose up -d --no-build --no-deps --force-recreate --pull never backend "$frontend_service"
+  echo "前后端容器已更新。节点 Agent 可在主机管理中按需升级。"
   exit 0
 fi
+
+mkdir -p "${INSTALL_DIR}/config" "${INSTALL_DIR}/data/downloads/agent" "${INSTALL_DIR}/data/certs/monitor-grpc"
 
 if [[ -z "${PUBLIC_BASE_URL}" ]]; then
   HOST_IP="$(detect_host_ip)"
   PUBLIC_BASE_URL="$(prompt_with_default 'PUBLIC_BASE_URL (用于前端访问/agent 下载链接)' "https://${HOST_IP}:${WEB_PORT}")"
 fi
 
-DOWNLOAD_SECRET="${DOWNLOAD_SECRET:-$(rand_lc_alnum 64)}"
-PASSWORD_PEPPER="${PASSWORD_PEPPER:-$(rand_lc_alnum 64)}"
-
-AGENT_AMD64_PATH=""
-AGENT_ARM64_PATH=""
-AGENT_AMD64_SHA=""
-AGENT_ARM64_SHA=""
-if [[ -f "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" ]]; then
-  AGENT_AMD64_PATH="/downloads/agent/linkerx-agent-linux-amd64"
-  if command -v sha256sum >/dev/null 2>&1; then
-    AGENT_AMD64_SHA="$(sha256sum "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" | awk '{print $1}')"
-  else
-    AGENT_AMD64_SHA="$(shasum -a 256 "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-amd64" | awk '{print $1}')"
-  fi
+if [[ -z "${LINKERX_LIC_LICENSE_ID}" ]]; then
+  LINKERX_LIC_LICENSE_ID="$(prompt_with_default 'License ID（可留空，留空则只读）' "")"
 fi
-if [[ -f "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" ]]; then
-  AGENT_ARM64_PATH="/downloads/agent/linkerx-agent-linux-arm64"
-  if command -v sha256sum >/dev/null 2>&1; then
-    AGENT_ARM64_SHA="$(sha256sum "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" | awk '{print $1}')"
-  else
-    AGENT_ARM64_SHA="$(shasum -a 256 "${INSTALL_DIR}/data/downloads/agent/linkerx-agent-linux-arm64" | awk '{print $1}')"
-  fi
+if [[ -z "${LINKERX_LIC_ENROLL_TOKEN}" ]]; then
+  LINKERX_LIC_ENROLL_TOKEN="$(prompt_with_default 'Enroll Token（可留空）' "")"
 fi
 
-ARTIFACTS_JSON="[]"
-if [[ -n "${AGENT_AMD64_PATH}" || -n "${AGENT_ARM64_PATH}" ]]; then
-  ARTIFACTS_JSON="["
-  if [[ -n "${AGENT_AMD64_PATH}" ]]; then
-    ARTIFACTS_JSON="${ARTIFACTS_JSON}{\"os\":\"linux\",\"arch\":\"amd64\",\"path\":\"${AGENT_AMD64_PATH}\",\"sha256\":\"${AGENT_AMD64_SHA}\"}"
-  fi
-  if [[ -n "${AGENT_ARM64_PATH}" ]]; then
-    if [[ "${ARTIFACTS_JSON}" != "[" ]]; then
-      ARTIFACTS_JSON="${ARTIFACTS_JSON},"
-    fi
-    ARTIFACTS_JSON="${ARTIFACTS_JSON}{\"os\":\"linux\",\"arch\":\"arm64\",\"path\":\"${AGENT_ARM64_PATH}\",\"sha256\":\"${AGENT_ARM64_SHA}\"}"
-  fi
-  ARTIFACTS_JSON="${ARTIFACTS_JSON}]"
-fi
+DOWNLOAD_SECRET="${DOWNLOAD_SECRET:-$(rand_b64)}"
+PASSWORD_PEPPER="${PASSWORD_PEPPER:-$(rand_b64)}"
 
 if command -v openssl >/dev/null 2>&1; then
   CERT_DIR="${INSTALL_DIR}/data/certs/monitor-grpc"
@@ -381,6 +385,9 @@ EOF
   fi
 fi
 
+ARTIFACTS_JSON="[]"
+
+
 NGINX_CERT_DIR="${INSTALL_DIR}/config/nginx/certs"
 NGINX_TLS_CRT="${NGINX_CERT_DIR}/tls.crt"
 NGINX_TLS_KEY="${NGINX_CERT_DIR}/tls.key"
@@ -397,6 +404,7 @@ if [[ ! -f "${NGINX_TLS_CRT}" || ! -f "${NGINX_TLS_KEY}" ]]; then
     echo "openssl not found; please provide ${NGINX_TLS_CRT} and ${NGINX_TLS_KEY}"
     exit 1
   fi
+
   CN="${DEFAULT_DNS}"
   if [[ -n "${NGINX_TLS_DNS}" ]]; then
     CN="${NGINX_TLS_DNS%%,*}"
@@ -442,6 +450,7 @@ EOF
     ip_i=$((ip_i+1))
     echo "IP.${ip_i} = ${pp}" >> "${TMP_CNF}"
   done
+
   openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes -keyout "${NGINX_TLS_KEY}" -out "${NGINX_TLS_CRT}" -config "${TMP_CNF}" -extensions v3_req >/dev/null 2>&1
   rm -f "${TMP_CNF}"
 fi
@@ -455,8 +464,8 @@ cat > "${INSTALL_DIR}/config/linkerx_conf.json" <<EOF
     "tls_key_file": "/data/certs/monitor-grpc/server.key",
     "tls_ca_file": "/data/certs/monitor-grpc/ca.crt",
     "cert_out_dir": "/data/certs/monitor-grpc",
-    "cert_ips": "${MONITOR_GRPC_CERT_IPS:-}",
-    "cert_dns": "${MONITOR_GRPC_CERT_DNS:-}",
+    "cert_ips": "${MONITOR_GRPC_CERT_IPS}",
+    "cert_dns": "${MONITOR_GRPC_CERT_DNS}",
     "ca_compat_minutes": 1440,
     "ca_version": 0,
     "ca_rotation_pending_until_unix_millis": 0
@@ -470,7 +479,7 @@ cat > "${INSTALL_DIR}/config/linkerx_conf.json" <<EOF
   },
   "agent_update": {
     "base_url": "${PUBLIC_BASE_URL}",
-    "expires_seconds": 300,
+    "expires_seconds": 1800,
     "download_path_prefix": "/downloads/agent",
     "download_secret": "${DOWNLOAD_SECRET}",
     "release": {
@@ -514,7 +523,25 @@ http {
       try_files \$uri =404;
     }
 
+    location ^~ /api/downloads/agent/ {
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_buffering off;
+      proxy_max_temp_file_size 0;
+      proxy_read_timeout 600s;
+      proxy_send_timeout 600s;
+      proxy_pass http://backend:8000;
+      proxy_set_header Host \$host;
+      proxy_set_header X-Real-IP \$remote_addr;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      add_header X-Accel-Buffering "no" always;
+    }
+
     location /api/ {
+      client_max_body_size 512m;
+      proxy_read_timeout 300s;
+      proxy_send_timeout 300s;
       proxy_pass http://backend:8000;
       proxy_set_header Host \$host;
       proxy_set_header X-Real-IP \$remote_addr;
@@ -550,6 +577,10 @@ http {
 }
 EOF
 
+if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
+  ( cd "${INSTALL_DIR}" && docker compose down >/dev/null 2>&1 || true )
+fi
+
 cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
 name: linkerx
 
@@ -565,8 +596,8 @@ services:
       - "${GRPC_PORT}:${GRPC_PORT}"
     restart: unless-stopped
 
-  frontend:
-    image: ${FRONTEND_IMAGE}
+  nginx:
+    image: ${NGINX_IMAGE}
     depends_on:
       - backend
     volumes:
@@ -579,9 +610,21 @@ services:
     restart: unless-stopped
 EOF
 
+ADMIN_USERNAME="admin"
+ADMIN_PASSWORD="$(gen_admin_password)"
+
+stage_panel_certificate
 cd "${INSTALL_DIR}"
-docker compose up -d
+INSTALL_DIR="$PWD"
+docker run --rm --network none -w /data \
+  -v "${INSTALL_DIR}/data:/data" \
+  -v "${INSTALL_DIR}/config/linkerx_conf.json:/etc/linkerx/linkerx_conf.json:ro" \
+  -e "LINKERX_INIT_ADMIN_PASSWORD=${ADMIN_PASSWORD}" \
+  "${BACKEND_IMAGE}" init-admin -c /etc/linkerx/linkerx_conf.json
+docker compose up -d --force-recreate --pull never
 
 echo "ok"
 echo "ui: ${PUBLIC_BASE_URL}"
 echo "grpc: $(host_from_url "${PUBLIC_BASE_URL}"):${GRPC_PORT}"
+echo "username: ${ADMIN_USERNAME}"
+echo "password: ${ADMIN_PASSWORD}"
