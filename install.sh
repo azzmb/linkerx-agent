@@ -28,8 +28,8 @@ check_sums() {
 # An explicitly configured archive publisher uses the same offline installer.
 if [[ -z "$bundle" && -n "${LINKERX_BUNDLE_URL:-}$release_base" ]]; then
   case "$(uname -m)" in
-    amd64|x86_64) arch=amd64; expected='37409cf1c8cc3faaa9e84440eaafb598cf78e82b20113c65d9c563fa1d0327db' ;;
-    arm64|aarch64) arch=arm64; expected='06e499e7c7d42ff878ca612dc662025179701649ac619892f4493720455a9eed' ;;
+    amd64|x86_64) arch=amd64; expected='54732e15a334b43a5a3abac11eae6154f73d890c769cdd1a3af3a23d2458cbc9' ;;
+    arm64|aarch64) arch=arm64; expected='d205cba9e3b8e95c94fc1593cc52d7be73be3cb87ac714f327e7c397d37d79e2' ;;
     *) echo "不支持的面板架构" >&2; exit 2 ;;
   esac
   expected="${LINKERX_BUNDLE_SHA256:-$expected}"
@@ -89,19 +89,153 @@ if [[ ! -w "$(dirname "$INSTALL_DIR")" && ! -d "$INSTALL_DIR" ]]; then
   INSTALL_DIR="${HOME}/LinkerX"
 fi
 
-if command -v docker >/dev/null 2>&1; then
-  :
-else
-  echo "docker not found"
-  exit 1
-fi
+run_as_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    echo "需要 root 权限或 sudo 才能自动安装/启动 Docker" >&2
+    return 1
+  fi
+}
 
-if docker compose version >/dev/null 2>&1; then
-  :
-else
-  echo "docker compose not found"
-  exit 1
-fi
+install_curl_if_missing() {
+  if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    run_as_root apt-get update && run_as_root apt-get install -y --no-install-recommends curl ca-certificates
+  elif command -v dnf >/dev/null 2>&1; then
+    run_as_root dnf install -y curl ca-certificates
+  elif command -v yum >/dev/null 2>&1; then
+    run_as_root yum install -y curl ca-certificates
+  elif command -v zypper >/dev/null 2>&1; then
+    run_as_root zypper --non-interactive install curl ca-certificates
+  elif command -v apk >/dev/null 2>&1; then
+    run_as_root apk add --no-cache curl ca-certificates
+  else
+    echo "缺少 curl/wget，且未识别到可用包管理器，请先手动安装 Docker" >&2
+    return 1
+  fi
+}
+
+install_docker_official() {
+  install_curl_if_missing
+  local tmp_script=""
+  tmp_script="$(mktemp)"
+  local dl_ok=0
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsSL --proto '=https' --proto-redir '=https' https://get.docker.com -o "$tmp_script"; then
+      dl_ok=1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if wget -qO "$tmp_script" https://get.docker.com; then
+      dl_ok=1
+    fi
+  fi
+  if [[ "$dl_ok" -ne 1 ]]; then
+    rm -f -- "$tmp_script"
+    echo "下载官方 Docker 安装脚本（https://get.docker.com）失败，请检查网络或手动安装 Docker" >&2
+    return 1
+  fi
+
+  local rc=0
+  if ! run_as_root sh "$tmp_script"; then
+    rc=$?
+  fi
+  rm -f -- "$tmp_script"
+  return "$rc"
+}
+
+install_compose_plugin() {
+  if command -v apt-get >/dev/null 2>&1; then
+    if run_as_root apt-get update && run_as_root apt-get install -y --no-install-recommends docker-compose-plugin; then
+      return 0
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if run_as_root dnf install -y docker-compose-plugin; then
+      return 0
+    fi
+  elif command -v yum >/dev/null 2>&1; then
+    if run_as_root yum install -y docker-compose-plugin; then
+      return 0
+    fi
+  elif command -v zypper >/dev/null 2>&1; then
+    if run_as_root zypper --non-interactive install docker-compose; then
+      return 0
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    if run_as_root apk add --no-cache docker-cli-compose; then
+      return 0
+    fi
+  fi
+  install_docker_official
+}
+
+ensure_docker_service() {
+  if docker info >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    run_as_root systemctl enable --now docker >/dev/null 2>&1 || true
+  elif command -v service >/dev/null 2>&1; then
+    run_as_root service docker start >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_docker() {
+  local is_offline=0
+  if [[ "${BASH_SOURCE[0]##*/}" == install_offline.sh || -n "${LINKERX_BUNDLE_DIR:-}" ]]; then
+    is_offline=1
+  fi
+
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    ensure_docker_service
+    if ! docker info >/dev/null 2>&1; then
+      echo "Docker 服务未运行或当前用户无权限访问 Docker Daemon；请启动 docker 服务或使用 root/sudo 重新运行。" >&2
+      exit 1
+    fi
+    return 0
+  fi
+
+  if [[ "$is_offline" -eq 1 && "${AUTO_INSTALL_DOCKER:-0}" != "1" ]]; then
+    echo "离线模式未检测到 Docker 或 Docker Compose，请先在目标机安装 Docker 后重试（如本机可联网，可设置 AUTO_INSTALL_DOCKER=1）。" >&2
+    exit 1
+  fi
+
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "当前系统非 Linux，请先手动安装 Docker 与 Docker Compose。" >&2
+    exit 1
+  fi
+
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "未检测到 Docker，正在自动安装..."
+    install_docker_official
+  fi
+
+  if ! docker compose version >/dev/null 2>&1; then
+    echo "未检测到 docker compose 插件，正在自动安装..."
+    install_compose_plugin
+  fi
+
+  ensure_docker_service
+
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "docker not found" >&2
+    exit 1
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    echo "docker compose not found" >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "Docker 已安装但当前用户无法连接 Docker Daemon；请使用 root/sudo 重新运行，或将当前用户加入 docker 组后重登。" >&2
+    exit 1
+  fi
+}
+
+ensure_docker
 
 rand_b64() {
   if command -v openssl >/dev/null 2>&1; then
