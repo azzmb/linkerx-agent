@@ -28,8 +28,8 @@ check_sums() {
 # An explicitly configured archive publisher uses the same offline installer.
 if [[ -z "$bundle" && -n "${LINKERX_BUNDLE_URL:-}$release_base" ]]; then
   case "$(uname -m)" in
-    amd64|x86_64) arch=amd64; expected='54732e15a334b43a5a3abac11eae6154f73d890c769cdd1a3af3a23d2458cbc9' ;;
-    arm64|aarch64) arch=arm64; expected='d205cba9e3b8e95c94fc1593cc52d7be73be3cb87ac714f327e7c397d37d79e2' ;;
+    amd64|x86_64) arch=amd64; expected='213fdcf20900314edfba33635ec9332de5ebf3258b376c5296a759525f948569' ;;
+    arm64|aarch64) arch=arm64; expected='e87b3debc7f8493bf1f30fc7521369562ae161e817b0edc69a10fba1d08e8cd1' ;;
     *) echo "不支持的面板架构" >&2; exit 2 ;;
   esac
   expected="${LINKERX_BUNDLE_SHA256:-$expected}"
