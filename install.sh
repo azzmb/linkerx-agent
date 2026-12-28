@@ -6,6 +6,14 @@ INSTALL_DIR="${INSTALL_DIR:-/opt/LinkerX}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
 WEB_PORT="${WEB_PORT:-6443}"
 GRPC_PORT="${GRPC_PORT:-6080}"
+if ! [[ "${WEB_PORT}" =~ ^[0-9]+$ ]] || (( WEB_PORT < 1 || WEB_PORT > 65535 )); then
+  echo "Invalid WEB_PORT: ${WEB_PORT}" >&2
+  exit 2
+fi
+if ! [[ "${GRPC_PORT}" =~ ^[0-9]+$ ]] || (( GRPC_PORT < 1 || GRPC_PORT > 65535 )); then
+  echo "Invalid GRPC_PORT: ${GRPC_PORT}" >&2
+  exit 2
+fi
 INSTALL_MODE="${INSTALL_MODE:-}"
 LINKERX_LIC_LICENSE_ID="${LINKERX_LIC_LICENSE_ID:-}"
 LINKERX_LIC_ENROLL_TOKEN="${LINKERX_LIC_ENROLL_TOKEN:-}"
@@ -28,8 +36,8 @@ check_sums() {
 # An explicitly configured archive publisher uses the same offline installer.
 if [[ -z "$bundle" && -n "${LINKERX_BUNDLE_URL:-}$release_base" ]]; then
   case "$(uname -m)" in
-    amd64|x86_64) arch=amd64; expected='213fdcf20900314edfba33635ec9332de5ebf3258b376c5296a759525f948569' ;;
-    arm64|aarch64) arch=arm64; expected='e87b3debc7f8493bf1f30fc7521369562ae161e817b0edc69a10fba1d08e8cd1' ;;
+    amd64|x86_64) arch=amd64; expected='f5e1a63fe210385a00644686094af970789773b56a19872fd974403b8a665807' ;;
+    arm64|aarch64) arch=arm64; expected='9c7932f7ffcb41e4475c4409613b570c9ecfd4776f2a795813b73498d5ab6a9e' ;;
     *) echo "不支持的面板架构" >&2; exit 2 ;;
   esac
   expected="${LINKERX_BUNDLE_SHA256:-$expected}"
@@ -376,21 +384,91 @@ ensure_nginx_backup_limits() {
         print "      proxy_read_timeout 600s;"
         print "      proxy_send_timeout 600s;"
         print "      proxy_pass http://backend:8000;"
-        print "      proxy_set_header Host $host;"
+        print "      proxy_set_header Host $http_host;"
+        print "      proxy_set_header X-Real-IP $remote_addr;"
+      print "      proxy_set_header X-Forwarded-Proto $scheme;"
+      print "      proxy_set_header X-Forwarded-For $remote_addr;"
+      print "      add_header X-Accel-Buffering \"no\" always;"
+      print "    }"
+      print ""
+      done = 1
+    }
+    { print }
+  ' "$conf" > "$tmp2"; then
+      chmod 644 "$tmp2" || true
+      mv -f -- "$tmp2" "$conf"
+    else
+      rm -f -- "$tmp2"
+    fi
+  fi
+  if ! grep -q 'zone=panel_auth_limit' "$conf"; then
+    local tmp3
+    tmp3="$(mktemp "$INSTALL_DIR/config/nginx.conf.XXXXXX")"
+    if awk '
+      /^[[:space:]]*http[[:space:]]*\{/ && !done {
+        print
+        print "  limit_req_zone $binary_remote_addr zone=panel_auth_limit:10m rate=12r/m;"
+        done = 1
+        next
+      }
+      { print }
+    ' "$conf" > "$tmp3"; then
+      chmod 644 "$tmp3" || true
+      mv -f -- "$tmp3" "$conf"
+    else
+      rm -f -- "$tmp3"
+    fi
+  fi
+  if ! grep -Eq 'location[[:space:]]+=[[:space:]]+/api/user/login[[:space:]]*\{' "$conf"; then
+    local tmp4
+    tmp4="$(mktemp "$INSTALL_DIR/config/nginx.conf.XXXXXX")"
+    if awk '
+      /^[[:space:]]*location[[:space:]]+\/api\/[[:space:]]*\{/ && !done {
+        print "    location = /api/user/login {"
+        print "      limit_req zone=panel_auth_limit burst=20 nodelay;"
+        print "      limit_req_status 429;"
+        print "      client_max_body_size 1m;"
+        print "      proxy_pass http://backend:8000;"
+        print "      proxy_set_header Host $http_host;"
         print "      proxy_set_header X-Real-IP $remote_addr;"
         print "      proxy_set_header X-Forwarded-Proto $scheme;"
-        print "      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
-        print "      add_header X-Accel-Buffering \"no\" always;"
+        print "      proxy_set_header X-Forwarded-For $remote_addr;"
         print "    }"
         print ""
         done = 1
       }
       { print }
-    ' "$conf" > "$tmp2"; then
-      chmod 644 "$tmp2" || true
-      mv -f -- "$tmp2" "$conf"
+    ' "$conf" > "$tmp4"; then
+      chmod 644 "$tmp4" || true
+      mv -f -- "$tmp4" "$conf"
     else
-      rm -f -- "$tmp2"
+      rm -f -- "$tmp4"
+    fi
+  fi
+  if ! grep -Eq 'location[[:space:]]+=[[:space:]]+/api/user/login/mfa[[:space:]]*\{' "$conf"; then
+    local tmp5
+    tmp5="$(mktemp "$INSTALL_DIR/config/nginx.conf.XXXXXX")"
+    if awk '
+      /^[[:space:]]*location[[:space:]]+\/api\/[[:space:]]*\{/ && !done {
+        print "    location = /api/user/login/mfa {"
+        print "      limit_req zone=panel_auth_limit burst=20 nodelay;"
+        print "      limit_req_status 429;"
+        print "      client_max_body_size 1m;"
+        print "      proxy_pass http://backend:8000;"
+        print "      proxy_set_header Host $http_host;"
+        print "      proxy_set_header X-Real-IP $remote_addr;"
+        print "      proxy_set_header X-Forwarded-Proto $scheme;"
+        print "      proxy_set_header X-Forwarded-For $remote_addr;"
+        print "    }"
+        print ""
+        done = 1
+      }
+      { print }
+    ' "$conf" > "$tmp5"; then
+      chmod 644 "$tmp5" || true
+      mv -f -- "$tmp5" "$conf"
+    else
+      rm -f -- "$tmp5"
     fi
   fi
 }
@@ -515,6 +593,7 @@ EOF
     done
     openssl req -new -key "${SVR_KEY}" -out "${CERT_DIR}/server.csr" -config "${TMP_CNF}" >/dev/null 2>&1
     openssl x509 -req -in "${CERT_DIR}/server.csr" -CA "${CA_CRT}" -CAkey "${CA_KEY}" -CAcreateserial -out "${SVR_CRT}" -days 3650 -sha256 -extensions v3_req -extfile "${TMP_CNF}" >/dev/null 2>&1
+    chmod 600 "${CA_KEY}" "${SVR_KEY}" || true
     rm -f "${CERT_DIR}/server.csr" "${CERT_DIR}/ca.srl" "${TMP_CNF}"
   fi
 fi
@@ -586,8 +665,19 @@ EOF
   done
 
   openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes -keyout "${NGINX_TLS_KEY}" -out "${NGINX_TLS_CRT}" -config "${TMP_CNF}" -extensions v3_req >/dev/null 2>&1
+  chmod 600 "${NGINX_TLS_KEY}" || true
   rm -f "${TMP_CNF}"
 fi
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
 
 cat > "${INSTALL_DIR}/config/linkerx_conf.json" <<EOF
 {
@@ -598,8 +688,8 @@ cat > "${INSTALL_DIR}/config/linkerx_conf.json" <<EOF
     "tls_key_file": "/data/certs/monitor-grpc/server.key",
     "tls_ca_file": "/data/certs/monitor-grpc/ca.crt",
     "cert_out_dir": "/data/certs/monitor-grpc",
-    "cert_ips": "${MONITOR_GRPC_CERT_IPS}",
-    "cert_dns": "${MONITOR_GRPC_CERT_DNS}",
+    "cert_ips": "$(json_escape "${MONITOR_GRPC_CERT_IPS}")",
+    "cert_dns": "$(json_escape "${MONITOR_GRPC_CERT_DNS}")",
     "ca_compat_minutes": 1440,
     "ca_version": 0,
     "ca_rotation_pending_until_unix_millis": 0
@@ -612,20 +702,20 @@ cat > "${INSTALL_DIR}/config/linkerx_conf.json" <<EOF
     "vacuum_interval": "24h"
   },
   "agent_update": {
-    "base_url": "${PUBLIC_BASE_URL}",
+    "base_url": "$(json_escape "${PUBLIC_BASE_URL}")",
     "expires_seconds": 1800,
     "download_path_prefix": "/downloads/agent",
-    "download_secret": "${DOWNLOAD_SECRET}",
+    "download_secret": "$(json_escape "${DOWNLOAD_SECRET}")",
     "release": {
       "artifacts": ${ARTIFACTS_JSON}
     }
   },
   "licensing": {
-    "license_id": "${LINKERX_LIC_LICENSE_ID}",
-    "enroll_token": "${LINKERX_LIC_ENROLL_TOKEN}"
+    "license_id": "$(json_escape "${LINKERX_LIC_LICENSE_ID}")",
+    "enroll_token": "$(json_escape "${LINKERX_LIC_ENROLL_TOKEN}")"
   },
   "auth": {
-    "password_pepper": "${PASSWORD_PEPPER}"
+    "password_pepper": "$(json_escape "${PASSWORD_PEPPER}")"
   }
 }
 EOF
@@ -638,6 +728,8 @@ http {
   include /etc/nginx/mime.types;
   default_type application/octet-stream;
   charset utf-8;
+  server_tokens off;
+  limit_req_zone \$binary_remote_addr zone=panel_auth_limit:10m rate=12r/m;
   map \$http_upgrade \$connection_upgrade {
     default upgrade;
     '' close;
@@ -645,6 +737,7 @@ http {
 
   server {
     listen 443 ssl;
+    http2 on;
     server_name _;
     root /usr/share/nginx/html;
     index index.html;
@@ -652,6 +745,18 @@ http {
 
     ssl_certificate /etc/nginx/certs/tls.crt;
     ssl_certificate_key /etc/nginx/certs/tls.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    client_max_body_size 4m;
 
     location /_next/ {
       try_files \$uri =404;
@@ -665,22 +770,55 @@ http {
       proxy_read_timeout 600s;
       proxy_send_timeout 600s;
       proxy_pass http://backend:8000;
-      proxy_set_header Host \$host;
+      proxy_set_header Host \$http_host;
       proxy_set_header X-Real-IP \$remote_addr;
       proxy_set_header X-Forwarded-Proto \$scheme;
-      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-For \$remote_addr;
       add_header X-Accel-Buffering "no" always;
     }
 
-    location /api/ {
+    location = /api/system/backup/inspect-file {
       client_max_body_size 512m;
       proxy_read_timeout 300s;
       proxy_send_timeout 300s;
       proxy_pass http://backend:8000;
-      proxy_set_header Host \$host;
+      proxy_set_header Host \$http_host;
       proxy_set_header X-Real-IP \$remote_addr;
       proxy_set_header X-Forwarded-Proto \$scheme;
-      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-For \$remote_addr;
+    }
+
+    location = /api/user/login {
+      limit_req zone=panel_auth_limit burst=20 nodelay;
+      limit_req_status 429;
+      client_max_body_size 1m;
+      proxy_pass http://backend:8000;
+      proxy_set_header Host \$http_host;
+      proxy_set_header X-Real-IP \$remote_addr;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-For \$remote_addr;
+    }
+
+    location = /api/user/login/mfa {
+      limit_req zone=panel_auth_limit burst=20 nodelay;
+      limit_req_status 429;
+      client_max_body_size 1m;
+      proxy_pass http://backend:8000;
+      proxy_set_header Host \$http_host;
+      proxy_set_header X-Real-IP \$remote_addr;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-For \$remote_addr;
+    }
+
+    location /api/ {
+      client_max_body_size 4m;
+      proxy_read_timeout 300s;
+      proxy_send_timeout 300s;
+      proxy_pass http://backend:8000;
+      proxy_set_header Host \$http_host;
+      proxy_set_header X-Real-IP \$remote_addr;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-For \$remote_addr;
     }
 
     location /downloads/agent/ {
@@ -728,6 +866,10 @@ services:
       - ./config/linkerx_conf.json:/etc/linkerx/linkerx_conf.json
     ports:
       - "${GRPC_PORT}:${GRPC_PORT}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
 
   nginx:
@@ -741,6 +883,8 @@ services:
     ports:
       - "${WEB_PORT}:443"
     command: ["nginx","-g","daemon off;"]
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 EOF
 
@@ -750,11 +894,15 @@ ADMIN_PASSWORD="$(gen_admin_password)"
 stage_panel_certificate
 cd "${INSTALL_DIR}"
 INSTALL_DIR="$PWD"
+INIT_ENV_FILE="$(mktemp)"
+chmod 600 "${INIT_ENV_FILE}"
+printf 'LINKERX_INIT_ADMIN_PASSWORD=%s\n' "${ADMIN_PASSWORD}" > "${INIT_ENV_FILE}"
 docker run --rm --network none -w /data \
   -v "${INSTALL_DIR}/data:/data" \
   -v "${INSTALL_DIR}/config/linkerx_conf.json:/etc/linkerx/linkerx_conf.json:ro" \
-  -e "LINKERX_INIT_ADMIN_PASSWORD=${ADMIN_PASSWORD}" \
+  --env-file "${INIT_ENV_FILE}" \
   "${BACKEND_IMAGE}" init-admin -c /etc/linkerx/linkerx_conf.json
+rm -f -- "${INIT_ENV_FILE}"
 docker compose up -d --force-recreate --pull never
 
 echo "ok"
