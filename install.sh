@@ -15,8 +15,6 @@ if ! [[ "${GRPC_PORT}" =~ ^[0-9]+$ ]] || (( GRPC_PORT < 1 || GRPC_PORT > 65535 )
   exit 2
 fi
 INSTALL_MODE="${INSTALL_MODE:-}"
-LINKERX_LIC_LICENSE_ID="${LINKERX_LIC_LICENSE_ID:-}"
-LINKERX_LIC_ENROLL_TOKEN="${LINKERX_LIC_ENROLL_TOKEN:-}"
 
 bundle="${LINKERX_BUNDLE_DIR:-}"
 if [[ "${BASH_SOURCE[0]##*/}" == install_offline.sh ]]; then bundle="$SCRIPT_DIR"; fi
@@ -36,8 +34,8 @@ check_sums() {
 # An explicitly configured archive publisher uses the same offline installer.
 if [[ -z "$bundle" && -n "${LINKERX_BUNDLE_URL:-}$release_base" ]]; then
   case "$(uname -m)" in
-    amd64|x86_64) arch=amd64; expected='f5e1a63fe210385a00644686094af970789773b56a19872fd974403b8a665807' ;;
-    arm64|aarch64) arch=arm64; expected='9c7932f7ffcb41e4475c4409613b570c9ecfd4776f2a795813b73498d5ab6a9e' ;;
+    amd64|x86_64) arch=amd64; expected='e28df85a2c7a23bed4bad980997e93e108549b2e5b4cc0a6ba4254e50d2507b6' ;;
+    arm64|aarch64) arch=arm64; expected='fd0bc1d52084bf87c0c467e8d632ea8ed39ea449cec026d107329a5a97382f81' ;;
     *) echo "不支持的面板架构" >&2; exit 2 ;;
   esac
   expected="${LINKERX_BUNDLE_SHA256:-$expected}"
@@ -513,13 +511,6 @@ if [[ -z "${PUBLIC_BASE_URL}" ]]; then
   PUBLIC_BASE_URL="$(prompt_with_default 'PUBLIC_BASE_URL (用于前端访问/agent 下载链接)' "https://${HOST_IP}:${WEB_PORT}")"
 fi
 
-if [[ -z "${LINKERX_LIC_LICENSE_ID}" ]]; then
-  LINKERX_LIC_LICENSE_ID="$(prompt_with_default 'License ID（可留空，留空则只读）' "")"
-fi
-if [[ -z "${LINKERX_LIC_ENROLL_TOKEN}" ]]; then
-  LINKERX_LIC_ENROLL_TOKEN="$(prompt_with_default 'Enroll Token（可留空）' "")"
-fi
-
 DOWNLOAD_SECRET="${DOWNLOAD_SECRET:-$(rand_b64)}"
 PASSWORD_PEPPER="${PASSWORD_PEPPER:-$(rand_b64)}"
 
@@ -711,8 +702,8 @@ cat > "${INSTALL_DIR}/config/linkerx_conf.json" <<EOF
     }
   },
   "licensing": {
-    "license_id": "$(json_escape "${LINKERX_LIC_LICENSE_ID}")",
-    "enroll_token": "$(json_escape "${LINKERX_LIC_ENROLL_TOKEN}")"
+    "license_id": "",
+    "enroll_token": ""
   },
   "auth": {
     "password_pepper": "$(json_escape "${PASSWORD_PEPPER}")"
@@ -910,3 +901,4 @@ echo "ui: ${PUBLIC_BASE_URL}"
 echo "grpc: $(host_from_url "${PUBLIC_BASE_URL}"):${GRPC_PORT}"
 echo "username: ${ADMIN_USERNAME}"
 echo "password: ${ADMIN_PASSWORD}"
+echo "提示：请使用上方管理员账号登录面板，在「系统设置 -> 授权激活」中填写 License ID 和 Enroll Token 完成激活。"
